@@ -1,0 +1,7 @@
+__pycache__/
+.venv/
+config.json
+*.bad-*.json
+.edge-headless-profile/
+ui-*-screenshot.png
+debug-*.png

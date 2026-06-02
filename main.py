@@ -33,6 +33,7 @@ CONFIG_PATH = APP_DIR / "config.json"
 MAX_LOGS = 300
 MAX_PROCESSED = 500
 MAX_PENDING = 50
+INTERNAL_TOKEN_RE = re.compile(r"__wechat_ai_(?:verify|sent_check)_\d+__")
 
 
 DEFAULT_CONFIG: dict[str, Any] = {
@@ -42,9 +43,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "vision_model": "",
     "temperature": 0.7,
     "max_tokens": 240,
-    "system_prompt": "你是一个微信聊天回复助手。回复要自然、简洁、有边界感，不冒充用户本人承诺事情。",
-    "reply_rules": "1. 30 字以内\n2. 语气像正常聊天\n3. 不编造事实\n4. 遇到转账、验证码、隐私、工作决策等内容，只提醒用户手动处理",
-    "reply_template": "联系人：{contact}\n消息：{message}\n当前时间：{now}\n\n请根据系统设定和回复规则生成一条可直接发送的中文回复。",
+    "system_prompt": "你是号主本人的微信代聊助手。目标不是回答问题，而是像号主本人在线聊天。你必须贴合号主的性格、关系边界和聊天习惯，不说自己是 AI，不解释规则。",
+    "owner_profile": "",
+    "owner_style": "短句为主，语气自然，熟人之间不要太正式。句末少用标点，不要每句都问问题。",
+    "style_samples": "",
+    "contact_profiles": "",
+    "reply_rules": "1. 像号主本人，不像客服\n2. 看关系和上下文，不逐条机械回复\n3. 可以对方几句后只接一个重点\n4. 1 到 2 条微信气泡，换行分隔\n5. 拿不准就含糊一点或短问一句\n6. 涉及钱、验证码、隐私、承诺和决定时不代答",
+    "reply_template": "你正在替号主本人微信聊天\n\n号主设定：\n{owner_profile}\n\n号主聊天习惯：\n{owner_style}\n\n号主聊天样本：\n{style_samples}\n\n聊天对象与关系：\n{contact_profile}\n\n最近上下文：\n{context}\n\n{contact} 这一轮说：\n{message}\n\n当前时间：{now}\n\n按号主本人的习惯自然接话。不要逐条答题，不要解释。输出 1 到 2 条微信气泡，多条用换行分隔。",
+    "context_messages": 8,
+    "reply_wait_seconds": 7.0,
+    "max_batch_messages": 4,
+    "max_reply_bubbles": 2,
+    "bubble_delay_min": 0.8,
+    "bubble_delay_max": 2.0,
     "vision_rules": "只识别当前打开聊天窗口里的最后一条可见文本消息。无法确定时返回 last_msg: null。",
     "auto_reply_contacts": [],
     "all_contacts_reply": False,
@@ -134,14 +145,31 @@ def normalize_config(raw: dict[str, Any], existing: dict[str, Any] | None = None
         ("send_delay_min", 0.0),
         ("send_delay_max", 0.0),
         ("focus_delay", 0.0),
+        ("reply_wait_seconds", 0.0),
+        ("bubble_delay_min", 0.0),
+        ("bubble_delay_max", 0.0),
     ):
         base[key] = to_float(base.get(key), float(DEFAULT_CONFIG[key]), minimum)
 
     base["max_tokens"] = to_int(base.get("max_tokens"), int(DEFAULT_CONFIG["max_tokens"]), 1)
+    base["context_messages"] = to_int(base.get("context_messages"), int(DEFAULT_CONFIG["context_messages"]), 0)
+    base["max_batch_messages"] = to_int(base.get("max_batch_messages"), int(DEFAULT_CONFIG["max_batch_messages"]), 1)
+    base["max_reply_bubbles"] = to_int(base.get("max_reply_bubbles"), int(DEFAULT_CONFIG["max_reply_bubbles"]), 1)
     base["api_base"] = str(base.get("api_base", "")).rstrip("/")
     base["model"] = str(base.get("model") or DEFAULT_CONFIG["model"]).strip()
     base["vision_model"] = str(base.get("vision_model") or "").strip()
     base["wechat_window_keyword"] = str(base.get("wechat_window_keyword") or "微信").strip()
+    for key in (
+        "system_prompt",
+        "owner_profile",
+        "owner_style",
+        "style_samples",
+        "contact_profiles",
+        "reply_rules",
+        "reply_template",
+        "vision_rules",
+    ):
+        base[key] = str(base.get(key) or "")
     base["input_mode"] = "keyboard" if base.get("input_mode") == "keyboard" else "clipboard"
     send_hotkey = str(base.get("send_hotkey") or "button")
     base["send_hotkey"] = send_hotkey if send_hotkey in {"button", "enter", "ctrl_enter"} else "button"
@@ -150,6 +178,8 @@ def normalize_config(raw: dict[str, Any], existing: dict[str, Any] | None = None
         base["typing_delay_min"], base["typing_delay_max"] = base["typing_delay_max"], base["typing_delay_min"]
     if base["send_delay_min"] > base["send_delay_max"]:
         base["send_delay_min"], base["send_delay_max"] = base["send_delay_max"], base["send_delay_min"]
+    if base["bubble_delay_min"] > base["bubble_delay_max"]:
+        base["bubble_delay_min"], base["bubble_delay_max"] = base["bubble_delay_max"], base["bubble_delay_min"]
 
     return base
 
@@ -215,6 +245,10 @@ class BotController:
         self.processed: deque[str] = deque(maxlen=MAX_PROCESSED)
         self.processed_set: set[str] = set()
         self.pending: deque[dict[str, Any]] = deque(maxlen=MAX_PENDING)
+        self.histories: dict[str, deque[dict[str, str]]] = {}
+        self.history_keys: deque[str] = deque(maxlen=MAX_PROCESSED)
+        self.history_key_set: set[str] = set()
+        self.incoming_batches: dict[str, dict[str, Any]] = {}
         self.last_reply_time = 0.0
         self.last_error = ""
         self.stats = {
@@ -247,6 +281,7 @@ class BotController:
                 "last_error": self.last_error,
                 "stats": deepcopy(self.stats),
                 "pending": list(self.pending),
+                "queued": self._queued_summary_locked(),
                 "logs": list(self.logs)[:80],
                 "config": public_config(config),
                 "readiness": get_readiness_warnings(config),
@@ -280,9 +315,93 @@ class BotController:
         with self.lock:
             return key in self.processed_set
 
+    def _is_queued(self, key: str) -> bool:
+        with self.lock:
+            return any(key in batch["keys"] for batch in self.incoming_batches.values())
+
     def _add_pending(self, item: dict[str, Any]) -> None:
         with self.lock:
             self.pending.appendleft(item)
+
+    def _queued_summary_locked(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "contact": batch["contact"],
+                "count": len(batch["messages"]),
+                "last_seen": batch["last_seen_text"],
+            }
+            for batch in self.incoming_batches.values()
+        ]
+
+    def _queue_incoming(self, contact: str, text: str, key: str, input_pos: dict[str, int] | None, config: dict[str, Any]) -> None:
+        normalized_contact = normalize_contact_name(contact)
+        now = time.time()
+        with self.lock:
+            batch = self.incoming_batches.setdefault(
+                normalized_contact,
+                {
+                    "contact": contact,
+                    "messages": [],
+                    "keys": set(),
+                    "last_seen_at": now,
+                    "last_seen_text": text,
+                    "input_pos": input_pos,
+                },
+            )
+            if key in batch["keys"]:
+                return
+            max_batch = int(config.get("max_batch_messages", 4))
+            batch["messages"].append({"text": text, "key": key, "time": now_text()})
+            batch["keys"].add(key)
+            if len(batch["messages"]) > max_batch:
+                removed = batch["messages"].pop(0)
+                batch["keys"].discard(removed["key"])
+            batch["contact"] = contact
+            batch["last_seen_at"] = now
+            batch["last_seen_text"] = text
+            batch["input_pos"] = input_pos
+
+    def _ready_batches(self, config: dict[str, Any]) -> list[dict[str, Any]]:
+        wait_seconds = float(config.get("reply_wait_seconds", 7.0))
+        now = time.time()
+        ready: list[dict[str, Any]] = []
+        with self.lock:
+            for normalized_contact, batch in list(self.incoming_batches.items()):
+                if now - float(batch["last_seen_at"]) < wait_seconds:
+                    continue
+                if now - self.last_reply_time < float(config["min_msg_interval"]):
+                    continue
+                ready.append(batch)
+                del self.incoming_batches[normalized_contact]
+        return ready
+
+    def _remember_history(self, contact: str, role: str, text: str, key: str | None = None) -> None:
+        clean_text = sanitize_message_text(text)
+        if not clean_text:
+            return
+        normalized_contact = normalize_contact_name(contact)
+        history_key = key or f"{normalized_contact}:{role}:{clean_text[:80]}"
+        with self.lock:
+            if history_key in self.history_key_set:
+                return
+            if len(self.history_keys) == self.history_keys.maxlen and self.history_keys:
+                old = self.history_keys.popleft()
+                self.history_key_set.discard(old)
+            self.history_keys.append(history_key)
+            self.history_key_set.add(history_key)
+
+            history = self.histories.setdefault(normalized_contact, deque(maxlen=40))
+            history.append({"time": now_text(), "role": role, "text": clean_text, "key": history_key})
+
+    def _get_history(self, contact: str, limit: int, exclude_key: str | None = None) -> list[dict[str, str]]:
+        if limit <= 0:
+            return []
+        normalized_contact = normalize_contact_name(contact)
+        with self.lock:
+            history = list(self.histories.get(normalized_contact, ()))
+        if exclude_key:
+            history = [item for item in history if item.get("key") != exclude_key]
+        return history[-limit:]
 
     def _pop_pending(self, item_id: str) -> dict[str, Any] | None:
         with self.lock:
@@ -303,6 +422,8 @@ class BotController:
             self._add_pending(item)
             raise
         self.last_reply_time = time.time()
+        self._remember_history(item["contact"], "user", item.get("message", ""), f"pending-in:{item['id']}")
+        self._remember_history(item["contact"], "assistant", item.get("reply", ""), f"pending-out:{item['id']}")
         with self.lock:
             self.stats["sent"] += 1
         self.log("info", f"已发送给 {item['contact']}: {item['reply']}")
@@ -333,12 +454,70 @@ class BotController:
         config = self.store.get()
         return generate_reply(config, contact or "测试联系人", message or "你好")
 
+    def _handle_ready_batches(self, config: dict[str, Any]) -> None:
+        for batch in self._ready_batches(config):
+            contact = str(batch["contact"])
+            messages = list(batch["messages"])
+            if not messages:
+                continue
+            batch_text = "\n".join(f"{index + 1}. {item['text']}" for index, item in enumerate(messages))
+            keys = [item["key"] for item in messages]
+            history = self._get_history(contact, int(config.get("context_messages", 8)))
+            self.log("info", f"对方停顿，合并 {len(messages)} 条消息准备回复 {contact}")
+
+            reply = generate_reply(config, contact, batch_text, history)
+            with self.lock:
+                self.stats["generated"] += 1
+
+            item = {
+                "id": f"{int(time.time() * 1000)}-{random.randint(1000, 9999)}",
+                "time": now_text(),
+                "contact": contact,
+                "message": "\n".join(msg["text"] for msg in messages),
+                "reply": reply,
+                "input_pos": batch.get("input_pos"),
+            }
+
+            if config["dry_run"] or config["require_confirmation"] or not config["enable_auto_send"]:
+                self._add_pending(item)
+                for key in keys:
+                    self._remember_processed(key)
+                self._remember_batch_history(contact, messages, reply, keys)
+                mode = "仅预览" if config["dry_run"] else "等待确认"
+                self.log("info", f"{mode}: {contact} -> {reply}")
+                continue
+
+            try:
+                simulate_reply(reply, batch.get("input_pos"), config)
+            except Exception as exc:
+                item["error"] = str(exc)
+                self._add_pending(item)
+                for key in keys:
+                    self._remember_processed(key)
+                self.log("error", f"自动发送失败，已转入待确认：{exc}")
+                continue
+
+            for key in keys:
+                self._remember_processed(key)
+            self._remember_batch_history(contact, messages, reply, keys)
+            self.last_reply_time = time.time()
+            with self.lock:
+                self.stats["sent"] += 1
+            self.log("info", f"已确认自动发送给 {contact}: {reply}")
+
+    def _remember_batch_history(self, contact: str, messages: list[dict[str, str]], reply: str, keys: list[str]) -> None:
+        for msg in messages:
+            self._remember_history(contact, "user", msg["text"], f"in:{msg['key']}")
+        joined_key = "|".join(keys)[:180]
+        self._remember_history(contact, "assistant", reply, f"out:{joined_key}")
+
     def _run_loop(self) -> None:
         last_capture_at = 0.0
         while not self.stop_event.is_set():
             config = self.store.get()
             try:
                 wait_for = max(0.2, float(config["poll_interval"]))
+                self._handle_ready_batches(config)
                 if time.time() - last_capture_at < float(config["screenshot_interval"]):
                     self.stop_event.wait(wait_for)
                     continue
@@ -356,7 +535,7 @@ class BotController:
                     continue
 
                 contact = str(last_msg.get("contact") or "").strip()
-                text = str(last_msg.get("text") or "").strip()
+                text = sanitize_message_text(str(last_msg.get("text") or "").strip())
                 is_self = to_bool(last_msg.get("is_self", True))
                 sender_side = str(last_msg.get("sender_side") or "").strip().lower()
                 input_pos = make_absolute_pos(last_msg.get("input_pos"), captured)
@@ -364,55 +543,31 @@ class BotController:
                 if is_self or sender_side in {"right", "self", "me", "mine"} or not contact or not text:
                     self.stop_event.wait(wait_for)
                     continue
+                if contains_internal_token(text):
+                    self.log("info", "跳过：内部校验文本")
+                    self.stop_event.wait(wait_for)
+                    continue
 
                 with self.lock:
                     self.stats["seen"] += 1
                 self.log("info", f"发现消息 {contact}: {text[:80]}")
 
-                ok, reason = should_reply(config, contact, text, self.last_reply_time)
+                ok, reason = should_reply(config, contact, text, -1)
                 key = message_key(contact, text)
-                if self._is_processed(key):
-                    ok, reason = False, "已处理过"
+                if self._is_processed(key) or self._is_queued(key):
+                    self.stop_event.wait(wait_for)
+                    continue
                 if not ok:
+                    self._remember_history(contact, "user", text, f"in:{key}")
                     with self.lock:
                         self.stats["skipped"] += 1
                     self.log("info", f"跳过：{reason}")
                     self.stop_event.wait(wait_for)
                     continue
 
-                reply = generate_reply(config, contact, text)
-                with self.lock:
-                    self.stats["generated"] += 1
-
-                item = {
-                    "id": f"{int(time.time() * 1000)}-{random.randint(1000, 9999)}",
-                    "time": now_text(),
-                    "contact": contact,
-                    "message": text,
-                    "reply": reply,
-                    "input_pos": input_pos,
-                }
-
-                if config["dry_run"] or config["require_confirmation"] or not config["enable_auto_send"]:
-                    self._add_pending(item)
-                    self._remember_processed(key)
-                    mode = "仅预览" if config["dry_run"] else "等待确认"
-                    self.log("info", f"{mode}: {contact} -> {reply}")
-                else:
-                    try:
-                        simulate_reply(reply, input_pos, config)
-                    except Exception as exc:
-                        item["error"] = str(exc)
-                        self._add_pending(item)
-                        self._remember_processed(key)
-                        self.log("error", f"自动发送失败，已转入待确认：{exc}")
-                        self.stop_event.wait(wait_for)
-                        continue
-                    self._remember_processed(key)
-                    self.last_reply_time = time.time()
-                    with self.lock:
-                        self.stats["sent"] += 1
-                    self.log("info", f"已确认自动发送给 {contact}: {reply}")
+                self._queue_incoming(contact, text, key, input_pos, config)
+                wait_seconds = float(config.get("reply_wait_seconds", 7.0))
+                self.log("info", f"已加入对话队列，等待对方停顿 {wait_seconds:g} 秒")
 
             except Exception as exc:
                 self.log("error", str(exc))
@@ -428,7 +583,7 @@ def message_key(contact: str, text: str) -> str:
 
 
 def should_reply(config: dict[str, Any], contact: str, text: str, last_reply_time: float) -> tuple[bool, str]:
-    if time.time() - last_reply_time < float(config["min_msg_interval"]):
+    if last_reply_time >= 0 and time.time() - last_reply_time < float(config["min_msg_interval"]):
         return False, "回复间隔未到"
 
     normalized_contact = normalize_contact_name(contact)
@@ -727,19 +882,36 @@ def analyze_screenshot(config: dict[str, Any], captured: CapturedWechat) -> dict
     return extract_json(content)
 
 
-def generate_reply(config: dict[str, Any], contact: str, message: str) -> str:
+def generate_reply(
+    config: dict[str, Any],
+    contact: str,
+    message: str,
+    history: list[dict[str, str]] | None = None,
+) -> str:
     template = str(config.get("reply_template") or DEFAULT_CONFIG["reply_template"])
+    clean_message = sanitize_message_text(message)
+    context_text = format_history_for_prompt(history or [])
+    contact_profile = get_contact_profile(contact, str(config.get("contact_profiles", "")))
     user_prompt = render_prompt_template(
         template,
         {
             "contact": contact,
-            "message": message,
+            "message": clean_message,
             "now": now_text(),
             "rules": str(config.get("reply_rules", "")),
+            "context": context_text,
+            "owner_profile": str(config.get("owner_profile", "")).strip() or "未填写",
+            "owner_style": str(config.get("owner_style", "")).strip() or "未填写",
+            "style_samples": str(config.get("style_samples", "")).strip() or "未填写",
+            "contact_profile": contact_profile or "未填写",
         },
     )
     if "{rules}" not in template:
         user_prompt += f"\n\n回复规则：\n{config.get('reply_rules', '')}"
+    if context_text and "{context}" not in template:
+        user_prompt += f"\n\n最近上下文：\n{context_text}"
+    if contact_profile and "{contact_profile}" not in template:
+        user_prompt += f"\n\n聊天对象与关系：\n{contact_profile}"
     content = call_chat_completion(
         config,
         [
@@ -747,8 +919,7 @@ def generate_reply(config: dict[str, Any], contact: str, message: str) -> str:
             {"role": "user", "content": user_prompt},
         ],
     )
-    reply = content.strip().strip('"').strip("'")
-    return re.sub(r"\s+", " ", reply)
+    return normalize_reply_output(content, int(config.get("max_reply_bubbles", 2)))
 
 
 def render_prompt_template(template: str, values: dict[str, str]) -> str:
@@ -756,6 +927,76 @@ def render_prompt_template(template: str, values: dict[str, str]) -> str:
     for key, value in values.items():
         rendered = rendered.replace("{" + key + "}", value)
     return rendered
+
+
+def get_contact_profile(contact: str, raw_profiles: str) -> str:
+    normalized_contact = normalize_contact_name(contact)
+    fallback: list[str] = []
+    for raw_line in str(raw_profiles or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        match = re.match(r"^(.+?)[=:：]\s*(.+)$", line)
+        if not match:
+            fallback.append(line)
+            continue
+        name, note = match.group(1).strip(), match.group(2).strip()
+        if normalize_contact_name(name) == normalized_contact:
+            return note
+        if normalize_contact_name(name) in {"默认", "default", "*"}:
+            fallback.append(note)
+    return "\n".join(fallback).strip()
+
+
+def contains_internal_token(text: str) -> bool:
+    return bool(INTERNAL_TOKEN_RE.search(str(text or "")))
+
+
+def sanitize_message_text(text: str) -> str:
+    cleaned = INTERNAL_TOKEN_RE.sub("", str(text or ""))
+    return cleaned.strip()
+
+
+def normalize_reply_output(text: str, max_bubbles: int) -> str:
+    raw = sanitize_message_text(text.strip().strip('"').strip("'"))
+    if not raw:
+        return ""
+    parts = split_reply_bubbles(raw, max_bubbles)
+    return "\n".join(parts)
+
+
+def split_reply_bubbles(text: str, max_bubbles: int) -> list[str]:
+    max_count = max(1, int(max_bubbles or 1))
+    raw = sanitize_message_text(text)
+    if not raw:
+        return []
+
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = re.sub(r"```(?:text)?", "", normalized).replace("```", "")
+    candidates = [part.strip(" \t-—:：") for part in normalized.split("\n") if part.strip(" \t-—:：")]
+    if len(candidates) <= 1:
+        candidates = [part.strip(" \t-—:：") for part in re.split(r"[|｜]+", normalized) if part.strip(" \t-—:：")]
+    cleaned: list[str] = []
+    for item in candidates:
+        item = re.sub(r"^\d+[\.、)]\s*", "", item)
+        item = re.sub(r"\s+", " ", item).strip()
+        if item:
+            cleaned.append(item)
+    if not cleaned:
+        one_line = re.sub(r"\s+", " ", normalized).strip()
+        cleaned = [one_line] if one_line else []
+    return cleaned[:max_count]
+
+
+def format_history_for_prompt(history: list[dict[str, str]]) -> str:
+    lines: list[str] = []
+    for item in history:
+        text = sanitize_message_text(item.get("text", ""))
+        if not text:
+            continue
+        speaker = "我" if item.get("role") == "assistant" else "对方"
+        lines.append(f"{speaker}: {text}")
+    return "\n".join(lines)
 
 
 def make_absolute_pos(pos: Any, captured: CapturedWechat) -> dict[str, int] | None:
@@ -816,6 +1057,10 @@ def simulate_reply(reply_text: str, input_pos: dict[str, int] | None, config: di
     except ImportError:
         raise RuntimeError("桌面输入需要 pyautogui 和 pywin32")
 
+    bubbles = split_reply_bubbles(reply_text, int(config.get("max_reply_bubbles", 2)))
+    if not bubbles:
+        raise RuntimeError("回复文本为空，已取消发送")
+
     hwnd = find_wechat_window(config)
     if not hwnd:
         raise RuntimeError("未找到微信窗口")
@@ -847,23 +1092,40 @@ def simulate_reply(reply_text: str, input_pos: dict[str, int] | None, config: di
             pass
     time.sleep(float(config["focus_delay"]))
 
+    try:
+        original_clipboard = get_clipboard_text()
+    except Exception:
+        original_clipboard = ""
+
+    try:
+        for index, bubble in enumerate(bubbles):
+            send_one_bubble(pyautogui, target, send_button, bubble, config)
+            if index < len(bubbles) - 1:
+                paced_sleep(float(config["bubble_delay_min"]), float(config["bubble_delay_max"]))
+    finally:
+        try:
+            set_clipboard_text(original_clipboard)
+        except Exception:
+            pass
+
+
+def send_one_bubble(pyautogui: Any, target: dict[str, int], send_button: dict[str, int], text: str, config: dict[str, Any]) -> None:
     pyautogui.click(target["x"], target["y"])
     paced_sleep(0.12, 0.28)
     pyautogui.hotkey("ctrl", "a")
     paced_sleep(0.05, 0.12)
 
-    set_clipboard_text(reply_text)
+    set_clipboard_text(text)
     pyautogui.hotkey("ctrl", "v")
     paced_sleep(0.18, 0.35)
 
     pyautogui.hotkey("ctrl", "a")
     paced_sleep(0.05, 0.12)
-    verify_token = f"__wechat_ai_verify_{int(time.time() * 1000)}__"
-    set_clipboard_text(verify_token)
+    set_clipboard_text("")
     pyautogui.hotkey("ctrl", "c")
     paced_sleep(0.08, 0.18)
     copied = get_clipboard_text()
-    if normalize_text_for_check(copied) != normalize_text_for_check(reply_text):
+    if normalize_text_for_check(copied) != normalize_text_for_check(text):
         raise RuntimeError("未确认回复文本已进入微信输入框，已取消自动发送")
 
     paced_sleep(float(config["send_delay_min"]), float(config["send_delay_max"]))
@@ -879,12 +1141,11 @@ def simulate_reply(reply_text: str, input_pos: dict[str, int] | None, config: di
     paced_sleep(0.08, 0.16)
     pyautogui.hotkey("ctrl", "a")
     paced_sleep(0.05, 0.12)
-    post_token = f"__wechat_ai_sent_check_{int(time.time() * 1000)}__"
-    set_clipboard_text(post_token)
+    set_clipboard_text("")
     pyautogui.hotkey("ctrl", "c")
     paced_sleep(0.08, 0.18)
     after_send = get_clipboard_text()
-    if normalize_text_for_check(after_send) == normalize_text_for_check(reply_text):
+    if normalize_text_for_check(after_send) == normalize_text_for_check(text):
         raise RuntimeError("发送后输入框仍保留回复文本，未确认发送成功")
 
 
@@ -958,8 +1219,9 @@ INDEX_HTML = r"""<!doctype html>
       margin: 0 auto;
       padding: 20px;
       display: grid;
-      grid-template-columns: minmax(0, 1.15fr) minmax(360px, .85fr);
+      grid-template-columns: minmax(0, 1fr) minmax(320px, 360px);
       gap: 16px;
+      align-items: start;
     }
     section, .panel {
       background: var(--panel);
@@ -969,6 +1231,53 @@ INDEX_HTML = r"""<!doctype html>
     }
     section { padding: 16px; }
     section + section { margin-top: 16px; }
+    .workspace, .side-stack { min-width: 0; }
+    .workspace-actions {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      margin-top: 4px;
+    }
+    .fold {
+      background: transparent;
+      border: 0;
+      box-shadow: none;
+      padding: 0;
+      margin-top: 10px;
+    }
+    .fold summary {
+      min-height: 40px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      box-shadow: var(--shadow);
+      cursor: pointer;
+      font-weight: 800;
+      list-style: none;
+    }
+    .fold summary::-webkit-details-marker { display: none; }
+    .fold summary::after {
+      content: "+";
+      color: var(--muted);
+      font-size: 18px;
+      line-height: 1;
+    }
+    .fold[open] summary::after { content: "-"; }
+    .fold-body {
+      margin-top: 8px;
+      padding: 14px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: #fff;
+      box-shadow: var(--shadow);
+    }
     h2 {
       margin: 0 0 12px;
       font-size: 15px;
@@ -993,6 +1302,20 @@ INDEX_HTML = r"""<!doctype html>
     .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
     .field { margin-bottom: 12px; }
     .row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+    .preset-bar {
+      display: grid;
+      grid-template-columns: minmax(180px, 280px) auto;
+      gap: 10px;
+      align-items: end;
+      margin-bottom: 12px;
+    }
+    .preset-buttons {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
+      align-items: center;
+      padding-bottom: 1px;
+    }
     .switch {
       display: grid;
       grid-template-columns: 20px 1fr;
@@ -1066,9 +1389,10 @@ INDEX_HTML = r"""<!doctype html>
     .pending-list, .logs {
       display: grid;
       gap: 10px;
-      max-height: 520px;
       overflow: auto;
     }
+    .pending-list { max-height: 280px; }
+    .log-workspace .logs { max-height: 560px; }
     .item {
       border: 1px solid var(--line);
       border-radius: 8px;
@@ -1096,13 +1420,22 @@ INDEX_HTML = r"""<!doctype html>
       word-break: break-word;
     }
     .log:last-child { border-bottom: 0; }
+    .log-empty {
+      min-height: 180px;
+      display: grid;
+      place-items: center;
+      color: var(--muted);
+      border: 1px dashed var(--line);
+      border-radius: 8px;
+      background: #fbfcfe;
+    }
     .level-error { color: var(--red); font-weight: 800; }
     .level-info { color: var(--green); font-weight: 800; }
     .muted { color: var(--muted); }
     @media (max-width: 980px) {
       .bar, main { grid-template-columns: 1fr; }
       main { padding: 12px; }
-      .grid, .grid3, .metrics { grid-template-columns: 1fr; }
+      .grid, .grid3, .metrics, .preset-bar { grid-template-columns: 1fr; }
       .status { justify-content: flex-start; }
     }
   </style>
@@ -1123,54 +1456,40 @@ INDEX_HTML = r"""<!doctype html>
     </div>
   </header>
   <main>
-    <div>
-      <section>
-        <div class="notice">无法承诺任何平台账号风控结果。建议保留确认发送、限频、敏感词拦截，并遵守微信使用规则。</div>
-        <h2>API</h2>
-        <div class="grid">
-          <div class="field">
-            <label>API Base</label>
-            <input id="api_base" placeholder="https://example.com/v1" />
-          </div>
-          <div class="field">
-            <label>API Key</label>
-            <input id="api_key" type="password" autocomplete="new-password" placeholder="留空则保留已保存密钥" />
-          </div>
-          <div class="field">
-            <label>对话模型</label>
-            <input id="model" />
-          </div>
-          <div class="field">
-            <label>视觉模型</label>
-            <input id="vision_model" placeholder="留空则使用对话模型" />
-          </div>
-        </div>
-        <div class="grid3">
-          <div class="field">
-            <label>温度</label>
-            <input id="temperature" type="number" min="0" max="2" step="0.1" />
-          </div>
-          <div class="field">
-            <label>最大 Token</label>
-            <input id="max_tokens" type="number" min="1" step="1" />
-          </div>
-          <div class="field">
-            <label>微信窗口关键词</label>
-            <input id="wechat_window_keyword" />
-          </div>
-        </div>
-        <div class="row">
-          <button id="saveBtn" class="blue">保存配置</button>
-          <button id="testApiBtn">测试 API</button>
-          <span id="saveHint" class="muted"></span>
-        </div>
-      </section>
-
-      <section>
+    <div class="workspace">
+      <section class="prompt-workspace">
         <h2>Prompt 与规则</h2>
+        <div class="preset-bar">
+          <div class="field">
+            <label>Prompt 预设</label>
+            <select id="promptPreset"></select>
+          </div>
+          <div class="preset-buttons">
+            <button id="applyPresetBtn" type="button">应用预设</button>
+            <button id="applyDefaultPromptBtn" type="button">本人在线</button>
+          </div>
+        </div>
         <div class="field">
           <label>系统 Prompt</label>
           <textarea id="system_prompt"></textarea>
+        </div>
+        <div class="grid">
+          <div class="field">
+            <label>号主本人设定</label>
+            <textarea id="owner_profile" placeholder="身份、性格、职业、说话边界"></textarea>
+          </div>
+          <div class="field">
+            <label>聊天对象与关系</label>
+            <textarea id="contact_profiles" placeholder="联系人=关系/称呼/注意点"></textarea>
+          </div>
+        </div>
+        <div class="field">
+          <label>本人聊天习惯</label>
+          <textarea id="owner_style" placeholder="常用口头禅、标点习惯、回复长短、情绪风格"></textarea>
+        </div>
+        <div class="field">
+          <label>本人聊天样本</label>
+          <textarea id="style_samples" placeholder="粘贴几条号主自己发过的消息"></textarea>
         </div>
         <div class="field">
           <label>回复规则</label>
@@ -1179,6 +1498,10 @@ INDEX_HTML = r"""<!doctype html>
         <div class="field">
           <label>回复模板</label>
           <textarea id="reply_template"></textarea>
+        </div>
+        <div class="field">
+          <label>上下文条数</label>
+          <input id="context_messages" type="number" min="0" max="40" step="1" />
         </div>
         <div class="field">
           <label>视觉识别附加规则</label>
@@ -1195,69 +1518,22 @@ INDEX_HTML = r"""<!doctype html>
           </div>
         </div>
         <div class="row">
+          <button id="saveBtn" class="blue">保存配置</button>
           <button id="testReplyBtn">生成测试回复</button>
+          <span id="saveHint" class="muted"></span>
           <span id="testReplyResult" class="muted"></span>
         </div>
       </section>
 
-      <section>
-        <h2>联系人与发送策略</h2>
-        <label class="switch"><input id="all_contacts_reply" type="checkbox" />回复所有联系人</label>
-        <label class="switch"><input id="dry_run" type="checkbox" />仅预览，不发送</label>
-        <label class="switch"><input id="require_confirmation" type="checkbox" />发送前需要确认</label>
-        <label class="switch"><input id="enable_auto_send" type="checkbox" />允许自动发送</label>
-        <div class="grid">
-          <div class="field">
-            <label>回复名单</label>
-            <textarea id="auto_reply_contacts" placeholder="每行一个联系人"></textarea>
-          </div>
-          <div class="field">
-            <label>排除名单</label>
-            <textarea id="excluded_contacts" placeholder="每行一个联系人"></textarea>
-          </div>
-          <div class="field">
-            <label>敏感词拦截</label>
-            <textarea id="blocked_keywords" placeholder="每行一个词"></textarea>
-          </div>
-          <div class="field">
-            <label>触发词</label>
-            <textarea id="trigger_keywords" placeholder="留空则不限制"></textarea>
-          </div>
-        </div>
-      </section>
-
-      <section>
-        <h2>RPA 节奏</h2>
-        <div class="grid3">
-          <div class="field"><label>轮询间隔</label><input id="poll_interval" type="number" min=".8" step=".1" /></div>
-          <div class="field"><label>截图间隔</label><input id="screenshot_interval" type="number" min=".8" step=".1" /></div>
-          <div class="field"><label>最小回复间隔</label><input id="min_msg_interval" type="number" min="0" step=".5" /></div>
-          <div class="field"><label>打字延迟下限</label><input id="typing_delay_min" type="number" min="0" step=".01" /></div>
-          <div class="field"><label>打字延迟上限</label><input id="typing_delay_max" type="number" min="0" step=".01" /></div>
-          <div class="field"><label>发送前等待下限</label><input id="send_delay_min" type="number" min="0" step=".1" /></div>
-          <div class="field"><label>发送前等待上限</label><input id="send_delay_max" type="number" min="0" step=".1" /></div>
-          <div class="field"><label>聚焦等待</label><input id="focus_delay" type="number" min="0" step=".05" /></div>
-          <div class="field">
-            <label>输入模式</label>
-            <select id="input_mode">
-              <option value="clipboard">剪贴板粘贴</option>
-              <option value="keyboard">键盘逐字</option>
-            </select>
-          </div>
-          <div class="field">
-            <label>发送动作</label>
-            <select id="send_hotkey">
-              <option value="button">点击发送按钮</option>
-              <option value="enter">Enter</option>
-              <option value="ctrl_enter">Ctrl + Enter</option>
-            </select>
-          </div>
-        </div>
+      <section class="log-workspace">
+        <h2>日志</h2>
+        <div id="logs" class="logs"></div>
       </section>
     </div>
 
-    <aside>
+    <aside class="side-stack">
       <section>
+        <div class="notice">无法承诺任何平台账号风控结果。建议保留确认发送、限频、敏感词拦截，并遵守微信使用规则。</div>
         <h2>状态</h2>
         <div class="metrics">
           <div class="metric"><b id="seen">0</b><span>识别</span></div>
@@ -1275,23 +1551,227 @@ INDEX_HTML = r"""<!doctype html>
       </section>
 
       <section>
-        <h2>日志</h2>
-        <div id="logs" class="logs"></div>
+        <h2>对话队列</h2>
+        <div id="queued" class="pending-list"></div>
       </section>
+
+      <details class="fold">
+        <summary>API</summary>
+        <div class="fold-body">
+          <div class="field">
+            <label>API Base</label>
+            <input id="api_base" placeholder="https://example.com/v1" />
+          </div>
+          <div class="field">
+            <label>API Key</label>
+            <input id="api_key" type="password" autocomplete="new-password" placeholder="留空则保留已保存密钥" />
+          </div>
+          <div class="field">
+            <label>对话模型</label>
+            <input id="model" />
+          </div>
+          <div class="field">
+            <label>视觉模型</label>
+            <input id="vision_model" placeholder="留空则使用对话模型" />
+          </div>
+          <div class="grid">
+            <div class="field">
+              <label>温度</label>
+              <input id="temperature" type="number" min="0" max="2" step="0.1" />
+            </div>
+            <div class="field">
+              <label>最大 Token</label>
+              <input id="max_tokens" type="number" min="1" step="1" />
+            </div>
+          </div>
+          <div class="field">
+            <label>微信窗口关键词</label>
+            <input id="wechat_window_keyword" />
+          </div>
+          <button id="testApiBtn">测试 API</button>
+        </div>
+      </details>
+
+      <details class="fold">
+        <summary>联系人与发送策略</summary>
+        <div class="fold-body">
+          <label class="switch"><input id="all_contacts_reply" type="checkbox" />回复所有联系人</label>
+          <label class="switch"><input id="dry_run" type="checkbox" />仅预览，不发送</label>
+          <label class="switch"><input id="require_confirmation" type="checkbox" />发送前需要确认</label>
+          <label class="switch"><input id="enable_auto_send" type="checkbox" />允许自动发送</label>
+          <div class="field">
+            <label>回复名单</label>
+            <textarea id="auto_reply_contacts" placeholder="每行一个联系人"></textarea>
+          </div>
+          <div class="field">
+            <label>排除名单</label>
+            <textarea id="excluded_contacts" placeholder="每行一个联系人"></textarea>
+          </div>
+          <div class="field">
+            <label>敏感词拦截</label>
+            <textarea id="blocked_keywords" placeholder="每行一个词"></textarea>
+          </div>
+          <div class="field">
+            <label>触发词</label>
+            <textarea id="trigger_keywords" placeholder="留空则不限制"></textarea>
+          </div>
+        </div>
+      </details>
+
+      <details class="fold">
+        <summary>RPA 节奏</summary>
+        <div class="fold-body">
+          <div class="grid">
+            <div class="field"><label>停顿后回复</label><input id="reply_wait_seconds" type="number" min="0" step=".5" /></div>
+            <div class="field"><label>最多合并消息</label><input id="max_batch_messages" type="number" min="1" max="10" step="1" /></div>
+            <div class="field"><label>最多回复气泡</label><input id="max_reply_bubbles" type="number" min="1" max="4" step="1" /></div>
+            <div class="field"><label>轮询间隔</label><input id="poll_interval" type="number" min=".8" step=".1" /></div>
+            <div class="field"><label>截图间隔</label><input id="screenshot_interval" type="number" min=".8" step=".1" /></div>
+            <div class="field"><label>最小回复间隔</label><input id="min_msg_interval" type="number" min="0" step=".5" /></div>
+            <div class="field"><label>聚焦等待</label><input id="focus_delay" type="number" min="0" step=".05" /></div>
+            <div class="field"><label>发送前等待下限</label><input id="send_delay_min" type="number" min="0" step=".1" /></div>
+            <div class="field"><label>发送前等待上限</label><input id="send_delay_max" type="number" min="0" step=".1" /></div>
+            <div class="field"><label>气泡间隔下限</label><input id="bubble_delay_min" type="number" min="0" step=".1" /></div>
+            <div class="field"><label>气泡间隔上限</label><input id="bubble_delay_max" type="number" min="0" step=".1" /></div>
+            <div class="field"><label>打字延迟下限</label><input id="typing_delay_min" type="number" min="0" step=".01" /></div>
+            <div class="field"><label>打字延迟上限</label><input id="typing_delay_max" type="number" min="0" step=".01" /></div>
+          </div>
+          <div class="field">
+            <label>输入模式</label>
+            <select id="input_mode">
+              <option value="clipboard">剪贴板粘贴</option>
+              <option value="keyboard">键盘逐字</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>发送动作</label>
+            <select id="send_hotkey">
+              <option value="button">点击发送按钮</option>
+              <option value="enter">Enter</option>
+              <option value="ctrl_enter">Ctrl + Enter</option>
+            </select>
+          </div>
+        </div>
+      </details>
     </aside>
   </main>
   <script>
     const ids = [
       "api_base","api_key","model","vision_model","temperature","max_tokens","wechat_window_keyword",
-      "system_prompt","reply_rules","reply_template","vision_rules",
+      "system_prompt","owner_profile","owner_style","style_samples","contact_profiles","reply_rules","reply_template","vision_rules",
+      "context_messages",
       "all_contacts_reply","dry_run","require_confirmation","enable_auto_send",
       "auto_reply_contacts","excluded_contacts","blocked_keywords","trigger_keywords",
+      "reply_wait_seconds","max_batch_messages","max_reply_bubbles",
       "poll_interval","screenshot_interval","min_msg_interval","typing_delay_min","typing_delay_max",
-      "send_delay_min","send_delay_max","focus_delay","input_mode","send_hotkey"
+      "send_delay_min","send_delay_max","bubble_delay_min","bubble_delay_max","focus_delay","input_mode","send_hotkey"
     ];
     const listFields = new Set(["auto_reply_contacts","excluded_contacts","blocked_keywords","trigger_keywords"]);
     const boolFields = new Set(["all_contacts_reply","dry_run","require_confirmation","enable_auto_send"]);
-    const numberFields = new Set(["temperature","max_tokens","poll_interval","screenshot_interval","min_msg_interval","typing_delay_min","typing_delay_max","send_delay_min","send_delay_max","focus_delay"]);
+    const numberFields = new Set(["temperature","max_tokens","context_messages","reply_wait_seconds","max_batch_messages","max_reply_bubbles","poll_interval","screenshot_interval","min_msg_interval","typing_delay_min","typing_delay_max","send_delay_min","send_delay_max","bubble_delay_min","bubble_delay_max","focus_delay"]);
+    const promptPresets = {
+      owner_online: {
+        label: "本人在线",
+        context_messages: 8,
+        reply_wait_seconds: 7,
+        max_batch_messages: 4,
+        max_reply_bubbles: 2,
+        system_prompt: `你是号主本人的微信代聊助手。目标不是回答问题，而是像号主本人在线聊天。你必须贴合号主的性格、关系边界和聊天习惯，不说自己是 AI，不解释规则。`,
+        owner_style: `短句为主，语气自然，熟人之间不要太正式。句末少用标点，不要每句都问问题。`,
+        reply_rules: `1. 像号主本人，不像客服
+2. 看关系和上下文，不逐条机械回复
+3. 可以对方几句后只接一个重点
+4. 1 到 2 条微信气泡，换行分隔
+5. 拿不准就含糊一点或短问一句
+6. 涉及钱、验证码、隐私、承诺和决定时不代答`,
+        reply_template: `你正在替号主本人微信聊天
+
+号主设定：
+{owner_profile}
+
+号主聊天习惯：
+{owner_style}
+
+号主聊天样本：
+{style_samples}
+
+聊天对象与关系：
+{contact_profile}
+
+最近上下文：
+{context}
+
+{contact} 这一轮说：
+{message}
+
+当前时间：{now}
+
+按号主本人的习惯自然接话。不要逐条答题，不要解释。输出 1 到 2 条微信气泡，多条用换行分隔。`
+      },
+      familiar_light: {
+        label: "熟人轻松",
+        context_messages: 10,
+        reply_wait_seconds: 8,
+        max_batch_messages: 5,
+        max_reply_bubbles: 2,
+        system_prompt: `你是号主本人的微信代聊助手。回复要有熟人感，轻松一点，但不能油腻或过度热情。优先模仿号主自己的说话习惯。`,
+        owner_style: `像熟人微信聊天，短句，能用“哈哈”“行”“好呀”“我看下”就别写长。少用标点，不连续追问。`,
+        reply_rules: `1. 像熟人接话，不像回答题
+2. 等对方这一轮说完再接
+3. 抓一个重点聊，不必每句都回
+4. 可分 1 到 2 条气泡
+5. 不编造经历，不替号主承诺`,
+        reply_template: `号主本人设定：
+{owner_profile}
+
+号主平时怎么聊：
+{owner_style}
+
+聊天样本：
+{style_samples}
+
+对方关系：
+{contact_profile}
+
+上下文：
+{context}
+
+{contact} 这一轮说：
+{message}
+
+像号主本人和熟人聊天一样自然接一句。`
+      },
+      work_owner: {
+        label: "工作克制",
+        context_messages: 8,
+        reply_wait_seconds: 5,
+        max_batch_messages: 4,
+        max_reply_bubbles: 2,
+        system_prompt: `你是号主本人的微信代聊助手，用号主本人的口吻处理工作聊天。回复要短、清楚、稳，不替号主做未经确认的承诺。`,
+        owner_style: `工作微信里简洁一点，需要确认就说“我看下”“我确认下”。不写长段，不用感叹号。`,
+        reply_rules: `1. 像号主本人处理工作微信
+2. 合并理解对方这一轮消息
+3. 简洁回复，不逐条解释
+4. 不确定就说确认一下
+5. 排期、报价、合同、转账等不代拍板`,
+        reply_template: `号主设定：
+{owner_profile}
+
+工作聊天习惯：
+{owner_style}
+
+对象关系：
+{contact_profile}
+
+上下文：
+{context}
+
+{contact} 这一轮说：
+{message}
+
+用号主本人工作微信口吻回复。`
+      }
+    };
     let configDirty = false;
     let configLoaded = false;
 
@@ -1336,6 +1816,20 @@ INDEX_HTML = r"""<!doctype html>
       }
       return config;
     }
+    function initPromptPresets() {
+      const select = el("promptPreset");
+      if (!select) return;
+      select.innerHTML = Object.entries(promptPresets).map(([key, preset]) => `<option value="${key}">${escapeHtml(preset.label)}</option>`).join("");
+      select.value = "owner_online";
+    }
+    function applyPromptPreset(key) {
+      const preset = promptPresets[key] || promptPresets.owner_online;
+      for (const field of ["system_prompt", "owner_style", "reply_rules", "reply_template", "context_messages", "reply_wait_seconds", "max_batch_messages", "max_reply_bubbles"]) {
+        const node = el(field);
+        if (node && preset[field] !== undefined) node.value = preset[field];
+      }
+      markDirty();
+    }
     async function saveConfig() {
       el("saveHint").textContent = "保存中...";
       const data = await api("/api/config", { method: "POST", body: JSON.stringify(collectConfig()) });
@@ -1365,13 +1859,20 @@ INDEX_HTML = r"""<!doctype html>
           </div>
         </div>
       `).join("") : '<div class="muted">暂无待确认回复</div>';
+      const queued = data.queued || [];
+      el("queued").innerHTML = queued.length ? queued.map(item => `
+        <div class="item">
+          <div class="item-head"><b>${escapeHtml(item.contact)}</b><span>${Number(item.count || 0)} 条</span></div>
+          <div class="msg">${escapeHtml(item.last_seen)}</div>
+        </div>
+      `).join("") : '<div class="muted">暂无等待中的对话</div>';
       el("logs").innerHTML = data.logs.length ? data.logs.map(log => `
         <div class="log">
           <span>${escapeHtml(log.time.slice(11))}</span>
           <span class="level-${escapeHtml(log.level)}">${escapeHtml(log.level)}</span>
           <span>${escapeHtml(log.message)}</span>
         </div>
-      `).join("") : '<div class="muted">暂无日志</div>';
+      `).join("") : '<div class="log-empty">暂无日志</div>';
     }
     function escapeHtml(value) {
       return String(value ?? "").replace(/[&<>"']/g, ch => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" }[ch]));
@@ -1390,6 +1891,11 @@ INDEX_HTML = r"""<!doctype html>
     window.skipPending = skipPending;
 
     el("saveBtn").onclick = () => saveConfig().catch(err => el("saveHint").textContent = err.message);
+    el("applyPresetBtn").onclick = () => applyPromptPreset(el("promptPreset").value);
+    el("applyDefaultPromptBtn").onclick = () => {
+      el("promptPreset").value = "owner_online";
+      applyPromptPreset("owner_online");
+    };
     el("startBtn").onclick = async () => {
       await saveConfig();
       await api("/api/start", { method: "POST", body: "{}" });
@@ -1422,6 +1928,7 @@ INDEX_HTML = r"""<!doctype html>
       node.addEventListener("input", markDirty);
       node.addEventListener("change", markDirty);
     }
+    initPromptPresets();
     refresh();
     setInterval(refresh, 2200);
   </script>

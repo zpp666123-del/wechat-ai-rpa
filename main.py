@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -56,7 +57,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "max_reply_bubbles": 2,
     "bubble_delay_min": 0.8,
     "bubble_delay_max": 2.0,
-    "vision_rules": "只识别当前打开聊天窗口里的最后一条可见文本消息。无法确定时返回 last_msg: null。",
+    "vision_rules": "整屏理解当前聊天区可见上下文，重点合并底部附近对方连续消息，不要只看最后一条。",
     "auto_reply_contacts": [],
     "all_contacts_reply": False,
     "excluded_contacts": [],
@@ -327,39 +328,39 @@ class BotController:
         return [
             {
                 "contact": batch["contact"],
-                "count": len(batch["messages"]),
+                "count": len(batch.get("keys") or batch.get("messages") or []),
                 "last_seen": batch["last_seen_text"],
             }
             for batch in self.incoming_batches.values()
         ]
 
-    def _queue_incoming(self, contact: str, text: str, key: str, input_pos: dict[str, int] | None, config: dict[str, Any]) -> None:
+    def _queue_incoming(
+        self,
+        contact: str,
+        text: str,
+        keys: list[str],
+        input_pos: dict[str, int] | None,
+        config: dict[str, Any],
+        reply: str | None = None,
+    ) -> None:
         normalized_contact = normalize_contact_name(contact)
         now = time.time()
+        clean_keys = [key for key in keys if key]
+        if not clean_keys:
+            return
         with self.lock:
-            batch = self.incoming_batches.setdefault(
-                normalized_contact,
-                {
-                    "contact": contact,
-                    "messages": [],
-                    "keys": set(),
-                    "last_seen_at": now,
-                    "last_seen_text": text,
-                    "input_pos": input_pos,
-                },
-            )
-            if key in batch["keys"]:
+            previous = self.incoming_batches.get(normalized_contact)
+            if previous and all(key in previous["keys"] for key in clean_keys):
                 return
-            max_batch = int(config.get("max_batch_messages", 4))
-            batch["messages"].append({"text": text, "key": key, "time": now_text()})
-            batch["keys"].add(key)
-            if len(batch["messages"]) > max_batch:
-                removed = batch["messages"].pop(0)
-                batch["keys"].discard(removed["key"])
-            batch["contact"] = contact
-            batch["last_seen_at"] = now
-            batch["last_seen_text"] = text
-            batch["input_pos"] = input_pos
+            self.incoming_batches[normalized_contact] = {
+                "contact": contact,
+                "messages": [{"text": text, "key": clean_keys[0], "time": now_text()}],
+                "keys": set(clean_keys),
+                "last_seen_at": now,
+                "last_seen_text": text,
+                "input_pos": input_pos,
+                "reply": reply or "",
+            }
 
     def _ready_batches(self, config: dict[str, Any]) -> list[dict[str, Any]]:
         wait_seconds = float(config.get("reply_wait_seconds", 7.0))
@@ -461,11 +462,13 @@ class BotController:
             if not messages:
                 continue
             batch_text = "\n".join(f"{index + 1}. {item['text']}" for index, item in enumerate(messages))
-            keys = [item["key"] for item in messages]
+            keys = list(batch.get("keys") or [item["key"] for item in messages])
             history = self._get_history(contact, int(config.get("context_messages", 8)))
-            self.log("info", f"对方停顿，合并 {len(messages)} 条消息准备回复 {contact}")
+            self.log("info", f"对方停顿，使用整屏截图上下文准备回复 {contact}")
 
-            reply = generate_reply(config, contact, batch_text, history)
+            reply = sanitize_message_text(str(batch.get("reply") or ""))
+            if not reply:
+                reply = generate_reply(config, contact, batch_text, history)
             with self.lock:
                 self.stats["generated"] += 1
 
@@ -529,18 +532,25 @@ class BotController:
                     continue
 
                 analysis = analyze_screenshot(config, captured)
-                last_msg = analysis.get("last_msg") if isinstance(analysis, dict) else None
-                if not isinstance(last_msg, dict):
+                if not isinstance(analysis, dict) or not to_bool(analysis.get("should_reply")):
                     self.stop_event.wait(wait_for)
                     continue
 
-                contact = str(last_msg.get("contact") or "").strip()
-                text = sanitize_message_text(str(last_msg.get("text") or "").strip())
-                is_self = to_bool(last_msg.get("is_self", True))
-                sender_side = str(last_msg.get("sender_side") or "").strip().lower()
-                input_pos = make_absolute_pos(last_msg.get("input_pos"), captured)
+                contact = str(analysis.get("contact") or "").strip()
+                visible_messages = analysis.get("visible_incoming_messages")
+                if isinstance(visible_messages, list):
+                    visible_message_texts = normalize_visible_message_texts(visible_messages)
+                    visible_text = "\n".join(visible_message_texts)
+                else:
+                    visible_message_texts = []
+                    visible_text = ""
+                text = sanitize_message_text(str(analysis.get("message") or "").strip()) or visible_text
+                reply = normalize_reply_output(str(analysis.get("reply") or ""), int(config.get("max_reply_bubbles", 2)))
+                is_self = to_bool(analysis.get("is_self_latest", False))
+                sender_side = str(analysis.get("sender_side") or "").strip().lower()
+                input_pos = make_absolute_pos(analysis.get("input_pos"), captured)
 
-                if is_self or sender_side in {"right", "self", "me", "mine"} or not contact or not text:
+                if is_self or sender_side in {"right", "self", "me", "mine"} or not contact or not text or not reply:
                     self.stop_event.wait(wait_for)
                     continue
                 if contains_internal_token(text):
@@ -548,26 +558,28 @@ class BotController:
                     self.stop_event.wait(wait_for)
                     continue
 
-                with self.lock:
-                    self.stats["seen"] += 1
-                self.log("info", f"发现消息 {contact}: {text[:80]}")
-
                 ok, reason = should_reply(config, contact, text, -1)
-                key = message_key(contact, text)
-                if self._is_processed(key) or self._is_queued(key):
+                message_keys = [message_key(contact, item) for item in visible_message_texts] or [message_key(contact, text)]
+                new_keys = [key for key in message_keys if not self._is_processed(key) and not self._is_queued(key)]
+                if not new_keys:
                     self.stop_event.wait(wait_for)
                     continue
+                with self.lock:
+                    self.stats["seen"] += len(new_keys)
+                self.log("info", f"整屏发现新消息 {contact}: {text[:120]}")
                 if not ok:
-                    self._remember_history(contact, "user", text, f"in:{key}")
+                    for key in new_keys:
+                        self._remember_processed(key)
+                    self._remember_history(contact, "user", text, f"in:{new_keys[0]}")
                     with self.lock:
                         self.stats["skipped"] += 1
                     self.log("info", f"跳过：{reason}")
                     self.stop_event.wait(wait_for)
                     continue
 
-                self._queue_incoming(contact, text, key, input_pos, config)
+                self._queue_incoming(contact, text, message_keys, input_pos, config, reply=reply)
                 wait_seconds = float(config.get("reply_wait_seconds", 7.0))
-                self.log("info", f"已加入对话队列，等待对方停顿 {wait_seconds:g} 秒")
+                self.log("info", f"已加入整屏回复队列，新增 {len(new_keys)} 条，等待对方停顿 {wait_seconds:g} 秒")
 
             except Exception as exc:
                 self.log("error", str(exc))
@@ -577,9 +589,25 @@ class BotController:
             self.running = False
 
 
+def normalize_visible_message_texts(value: list[Any]) -> list[str]:
+    messages: list[str] = []
+    seen: set[str] = set()
+    for item in value:
+        text = sanitize_message_text(str(item))
+        if not text:
+            continue
+        normalized = re.sub(r"\s+", " ", text).strip()
+        if not normalized or normalized in seen:
+            continue
+        seen.add(normalized)
+        messages.append(normalized)
+    return messages
+
+
 def message_key(contact: str, text: str) -> str:
     normalized = re.sub(r"\s+", " ", text.strip())
-    return f"{contact}:{normalized[:80]}"
+    digest = hashlib.sha1(normalized.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    return f"{contact}:{normalized[:80]}:{digest}"
 
 
 def should_reply(config: dict[str, Any], contact: str, text: str, last_reply_time: float) -> tuple[bool, str]:
@@ -823,41 +851,85 @@ def call_chat_completion(
 
 def extract_json(text: str) -> dict[str, Any]:
     content = text.strip()
-    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", content, re.S)
+    fenced = re.search(r"```(?:json)?\s*(.*?)\s*```", content, re.S)
     if fenced:
-        content = fenced.group(1)
-    else:
-        start = content.find("{")
-        end = content.rfind("}")
-        if start >= 0 and end > start:
-            content = content[start : end + 1]
-    return json.loads(content)
+        content = fenced.group(1).strip()
+    start = content.find("{")
+    end = content.rfind("}")
+    if start >= 0 and end > start:
+        content = content[start : end + 1]
+    content = re.sub(r",\s*([}\]])", r"\1", content)
+    parsed = json.loads(content)
+    if not isinstance(parsed, dict):
+        raise ValueError("JSON 根节点不是对象")
+    return parsed
 
 
 def analyze_screenshot(config: dict[str, Any], captured: CapturedWechat) -> dict[str, Any]:
     img_b64 = base64.b64encode(captured.png_bytes).decode("ascii")
-    prompt = f"""你是微信聊天窗口视觉分析助手。请根据截图返回严格 JSON：
+    owner_profile = str(config.get("owner_profile", "")).strip() or "未填写"
+    owner_style = str(config.get("owner_style", "")).strip() or "未填写"
+    style_samples = str(config.get("style_samples", "")).strip() or "未填写"
+    contact_profiles = str(config.get("contact_profiles", "")).strip() or "未填写"
+    reply_rules = str(config.get("reply_rules", "")).strip() or "未填写"
+    prompt = f"""你是微信当前聊天页的整屏分析与代回助手。请直接根据截图理解上下文并生成回复，返回严格 JSON。
 
 {{
-  "last_msg": null 或 {{
-    "contact": "发送最后一条可见消息的联系人名称",
-    "text": "最后一条可见文本消息内容",
-    "is_self": false,
-    "sender_side": "left",
-    "input_pos": {{"x": 200, "y": 700}}
-  }}
+  "contact": "当前聊天对象名称",
+  "visible_incoming_messages": ["截图里当前聊天区可见的对方左侧消息，按从上到下排序"],
+  "message": "对方这一轮连续表达的完整内容，合并所有相关可见消息，不要只写最后一条",
+  "should_reply": true,
+  "reply": "要发到微信里的最终回复，1 到 2 条，换行分隔",
+  "is_self_latest": false,
+  "sender_side": "left",
+  "input_pos": {{"x": 200, "y": 700}},
+  "reason": "简短说明为什么回复或不回复"
 }}
 
-规则：
-1. 先找聊天区域中 y 坐标最靠下的最后一个消息气泡，不要选择更上方的旧消息。
-2. 微信 PC 中右侧/绿色气泡通常是用户自己发送的消息；如果最靠下的消息在右侧或是自己发送的，返回 {{"last_msg": null}}。
-3. 只有最靠下的消息在左侧、来自对方、且是文本消息时，才返回 last_msg，并把 sender_side 设为 "left"。
-4. input_pos 是截图内输入框中心点的相对像素坐标。
-5. 无法确定联系人、消息内容或输入框位置时，返回 {{"last_msg": null}}。
-6. 只返回 JSON，不要解释。
+如果不该回复，返回：
+{{
+  "contact": "",
+  "visible_incoming_messages": [],
+  "message": "",
+  "should_reply": false,
+  "reply": "",
+  "is_self_latest": true,
+  "sender_side": "right",
+  "input_pos": null,
+  "reason": "原因"
+}}
 
-附加规则：
-{config.get("vision_rules", "")}
+截图阅读规则：
+1. 只看当前打开的聊天页聊天区，忽略左侧会话列表、搜索框、顶部标题、输入框草稿和控制台页面。
+2. 重点读取底部附近对方连续发来的左侧灰色气泡；如果对方一口气发了很多条，要整体理解这一轮，不要只取最后一条。
+3. visible_incoming_messages 要尽量包含截图里可见的对方左侧消息，按从上到下排序；message 要把这轮连续消息合成完整语义。
+4. 如果最底部最新消息是用户自己发的右侧/绿色气泡，或者没有新的对方消息，should_reply=false。
+5. 如果对方正在连续发消息，仍以当前截图可见内容整体回复，但回复要能接住整轮语境。
+6. input_pos 是截图内微信输入框中心点的相对像素坐标；无法确定时填 null。
+7. 只返回 JSON，不要 Markdown，不要解释。
+
+回复人格与内容规则：
+系统身份：
+{config.get("system_prompt", "")}
+
+号主设定：
+{owner_profile}
+
+号主聊天习惯：
+{owner_style}
+
+号主聊天样本：
+{style_samples}
+
+聊天对象与关系配置：
+{contact_profiles}
+
+回复规则：
+{reply_rules}
+
+当前时间：{now_text()}
+
+生成 reply 时必须像号主本人随手回微信：短、口语、接对方这一整轮话，不逐条机械回答，不讲道理，不解释规则。
 """
     messages = [
         {"role": "system", "content": "你只返回可解析的 JSON。"},
@@ -876,8 +948,8 @@ def analyze_screenshot(config: dict[str, Any], captured: CapturedWechat) -> dict
         config,
         messages,
         model=config.get("vision_model") or config["model"],
-        temperature=0.1,
-        max_tokens=500,
+        temperature=min(0.6, max(0.2, float(config.get("temperature", 0.7)))),
+        max_tokens=max(1000, int(config.get("max_tokens", 240)) + 700),
     )
     return extract_json(content)
 
